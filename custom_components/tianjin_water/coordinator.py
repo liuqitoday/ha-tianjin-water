@@ -11,17 +11,45 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .api import AuthenticationError, ConnectionError, ProtocolError, Snapshot, WaterClient
+from .api import (
+    AuthenticationError,
+    ConnectionError,
+    ProtocolError,
+    SessionRejectedError,
+    Snapshot,
+    WaterClient,
+)
 from .const import (
+    AUTH_STOP_REASONS,
+    CONF_CONNECTION_FAILURES,
+    CONF_PROTOCOL_FAILURES,
     CONF_STOPPED,
     DOMAIN,
     HISTORY_SECONDS,
-    MAX_TRANSIENT_FAILURES,
+    MAX_PROTOCOL_FAILURES,
+    MAX_RETRY_SECONDS,
     MIN_REQUEST_INTERVAL,
     POLL_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Response-level anomalies are retried with backoff. Data-integrity failures
+# (account mismatch, malformed meters/readings) still stop immediately.
+RETRYABLE_PROTOCOL_REASONS = frozenset(
+    {
+        "unexpected_http_status",
+        "unexpected_redirect",
+        "unexpected_response",
+        "response_too_large",
+        "business_rejected",
+    }
+)
+
+
+def retry_delay(failures: int) -> int:
+    """Return capped exponential backoff in seconds for consecutive failures."""
+    return min(POLL_SECONDS * 2 ** max(failures - 1, 0), MAX_RETRY_SECONDS)
 
 
 class WaterCoordinator(DataUpdateCoordinator[Snapshot]):
@@ -43,10 +71,21 @@ class WaterCoordinator(DataUpdateCoordinator[Snapshot]):
         self.stop_reason: str | None = entry.data.get(CONF_STOPPED)
         self.last_success = None
         self.history_updated = None
-        self.consecutive_errors = entry.data.get("connection_failures", 0)
+        self.consecutive_errors = entry.data.get(CONF_CONNECTION_FAILURES, 0)
+        self.consecutive_protocol_errors = entry.data.get(CONF_PROTOCOL_FAILURES, 0)
         self._history_at = float("-inf")
         self._attempt_at = float("-inf")
         self._last_error: Exception | None = None
+
+    def _persist_failures(self) -> None:
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={
+                **self.entry.data,
+                CONF_CONNECTION_FAILURES: self.consecutive_errors,
+                CONF_PROTOCOL_FAILURES: self.consecutive_protocol_errors,
+            },
+        )
 
     def _halt(self, reason: str) -> None:
         self.stop_reason = reason
@@ -54,7 +93,7 @@ class WaterCoordinator(DataUpdateCoordinator[Snapshot]):
         self.hass.config_entries.async_update_entry(
             self.entry, data={**self.entry.data, CONF_STOPPED: reason}
         )
-        if reason != "invalid_auth":
+        if reason not in AUTH_STOP_REASONS:
             ir.async_create_issue(
                 self.hass,
                 DOMAIN,
@@ -69,8 +108,8 @@ class WaterCoordinator(DataUpdateCoordinator[Snapshot]):
         self.hass.loop.call_soon(self.async_update_listeners)
 
     def _raise_if_stopped(self) -> None:
-        if self.stop_reason == "invalid_auth":
-            raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key="invalid_auth")
+        if self.stop_reason in AUTH_STOP_REASONS:
+            raise ConfigEntryAuthFailed(translation_domain=DOMAIN, translation_key=self.stop_reason)
         if self.stop_reason:
             raise ConfigEntryError(translation_domain=DOMAIN, translation_key="polling_stopped")
 
@@ -90,38 +129,49 @@ class WaterCoordinator(DataUpdateCoordinator[Snapshot]):
                 self.history_updated = dt_util.utcnow()
             else:
                 meters = self.data.meters
+        except SessionRejectedError:
+            self._halt("session_rejected")
+            raise ConfigEntryAuthFailed(
+                translation_domain=DOMAIN, translation_key="session_rejected"
+            ) from None
         except AuthenticationError:
             self._halt("invalid_auth")
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN, translation_key="invalid_auth"
             ) from None
         except ProtocolError as err:
-            self._halt(str(err))
-            raise ConfigEntryError(
-                translation_domain=DOMAIN, translation_key="polling_stopped"
-            ) from None
-        except ConnectionError:
-            self.consecutive_errors += 1
-            self.hass.config_entries.async_update_entry(
-                self.entry,
-                data={**self.entry.data, "connection_failures": self.consecutive_errors},
-            )
-            if self.consecutive_errors >= MAX_TRANSIENT_FAILURES:
-                self._halt("repeated_connection_error")
+            reason = str(err)
+            if reason not in RETRYABLE_PROTOCOL_REASONS:
+                self._halt(reason)
+                raise ConfigEntryError(
+                    translation_domain=DOMAIN, translation_key="polling_stopped"
+                ) from None
+            self.consecutive_protocol_errors += 1
+            self._persist_failures()
+            if self.consecutive_protocol_errors >= MAX_PROTOCOL_FAILURES:
+                self._halt(reason)
                 raise ConfigEntryError(
                     translation_domain=DOMAIN, translation_key="polling_stopped"
                 ) from None
             self._last_error = UpdateFailed(
                 translation_domain=DOMAIN,
-                translation_key="cannot_connect",
-                retry_after=POLL_SECONDS,
+                translation_key="unexpected_response",
+                retry_after=retry_delay(self.consecutive_protocol_errors),
             )
             raise self._last_error from None
-        if self.consecutive_errors:
-            self.hass.config_entries.async_update_entry(
-                self.entry, data={**self.entry.data, "connection_failures": 0}
+        except ConnectionError:
+            self.consecutive_errors += 1
+            self._persist_failures()
+            self._last_error = UpdateFailed(
+                translation_domain=DOMAIN,
+                translation_key="cannot_connect",
+                retry_after=retry_delay(self.consecutive_errors),
             )
-        self.consecutive_errors = 0
+            raise self._last_error from None
+        if self.consecutive_errors or self.consecutive_protocol_errors:
+            self.consecutive_errors = 0
+            self.consecutive_protocol_errors = 0
+            self._persist_failures()
         self._last_error = None
         self.last_success = dt_util.utcnow()
         return Snapshot(balance, meters)

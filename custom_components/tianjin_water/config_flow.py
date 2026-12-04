@@ -14,11 +14,13 @@ from .api import (
     AuthenticationError,
     ConnectionError,
     ProtocolError,
+    SessionRejectedError,
     WaterClient,
     normalize_session,
     opaque_id,
 )
 from .const import (
+    AUTH_STOP_REASONS,
     CONF_CUSTOM_ID,
     CONF_SESSION,
     CONF_STOPPED,
@@ -53,6 +55,8 @@ class TianjinWaterConfigFlow(ConfigFlow, domain=DOMAIN):
             await WaterClient(
                 session, data[CONF_CUSTOM_ID], data[CONF_SESSION], data[CONF_USER_AGENT]
             ).balance()
+        except SessionRejectedError:
+            return "session_expired"
         except AuthenticationError:
             return "invalid_auth"
         except ConnectionError:
@@ -112,7 +116,7 @@ class TianjinWaterConfigFlow(ConfigFlow, domain=DOMAIN):
                 if entry is None:
                     self._abort_if_unique_id_configured()
                 elif (
-                    entry.data.get(CONF_STOPPED) == "invalid_auth"
+                    entry.data.get(CONF_STOPPED) in AUTH_STOP_REASONS
                     and credential == entry.data[CONF_SESSION]
                 ):
                     raise ValueError("same_expired_session")

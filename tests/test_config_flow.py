@@ -39,7 +39,15 @@ async def test_duplicate_never_calls_upstream(hass, entry, http_mock):
     [
         ({"status": 401}, "invalid_auth"),
         ({"status": 404}, "unexpected_response"),
+        (
+            {
+                "status": 404,
+                "headers": {"Set-Cookie": "SESSION=anonymous_replacement; Path=/"},
+            },
+            "session_expired",
+        ),
         ({"status": 503}, "cannot_connect"),
+        ({"payload": {"code": "500", "message": "服务器异常"}}, "cannot_connect"),
     ],
 )
 async def test_ui_errors_do_not_leak_response(hass, http_mock, response, error):
@@ -51,8 +59,9 @@ async def test_ui_errors_do_not_leak_response(hass, http_mock, response, error):
     assert result["errors"] == {"base": error}
 
 
-async def test_reauth_same_expired_session_does_not_request(hass, entry, http_mock):
-    hass.config_entries.async_update_entry(entry, data={**entry.data, "stopped": "invalid_auth"})
+@pytest.mark.parametrize("stopped", ["invalid_auth", "session_rejected"])
+async def test_reauth_same_expired_session_does_not_request(hass, entry, http_mock, stopped):
+    hass.config_entries.async_update_entry(entry, data={**entry.data, "stopped": stopped})
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
         context={"source": config_entries.SOURCE_REAUTH, "entry_id": entry.entry_id},
@@ -69,7 +78,13 @@ async def test_reauth_same_expired_session_does_not_request(hass, entry, http_mo
 async def test_replacement_clears_stop_and_keeps_identity(hass, entry, http_mock, source):
     unique_id = entry.unique_id
     hass.config_entries.async_update_entry(
-        entry, data={**entry.data, "stopped": "invalid_auth", "connection_failures": 2}
+        entry,
+        data={
+            **entry.data,
+            "stopped": "session_rejected",
+            "connection_failures": 2,
+            "protocol_failures": 3,
+        },
     )
     result = await hass.config_entries.flow.async_init(
         DOMAIN,
@@ -90,4 +105,5 @@ async def test_replacement_clears_stop_and_keeps_identity(hass, entry, http_mock
     assert entry.data["session"] == SESSION + "new"
     assert "stopped" not in entry.data
     assert "connection_failures" not in entry.data
+    assert "protocol_failures" not in entry.data
     reload.assert_awaited_once_with(entry.entry_id)

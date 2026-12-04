@@ -35,6 +35,10 @@ class AuthenticationError(WaterError):
     """An explicit authentication rejection."""
 
 
+class SessionRejectedError(AuthenticationError):
+    """The service no longer recognizes the supplied account session."""
+
+
 class ProtocolError(WaterError):
     """A response that cannot safely be interpreted."""
 
@@ -132,7 +136,9 @@ class WaterClient:
                 raise self._stopped
             try:
                 return await self._request_once(endpoint, identifier)
-            except (AuthenticationError, ProtocolError) as err:
+            except AuthenticationError as err:
+                # Only explicit authentication rejections are latched. Response
+                # anomalies may be transient and must remain retryable.
                 self._stopped = err
                 raise
 
@@ -141,6 +147,7 @@ class WaterClient:
         self.last_body_bytes = None
         self.last_http_status = None
         self.last_content_type = None
+        self.session_cookie_seen = False
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
@@ -181,7 +188,11 @@ class WaterClient:
                 if response.status == 429 or response.status >= 500:
                     raise ConnectionError("server_unavailable")
                 if response.status != 200:
-                    # A 404 or a fresh anonymous SESSION alone is not proof of expiry.
+                    # A fresh anonymous SESSION on an authenticated request means
+                    # the service did not recognize the presented session. A 404
+                    # without a replacement cookie remains ambiguous.
+                    if 400 <= response.status < 500 and self.session_cookie_seen:
+                        raise SessionRejectedError("session_rejected")
                     raise ProtocolError("unexpected_http_status")
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
@@ -206,6 +217,9 @@ class WaterClient:
         if code in ("401", "403") or _AUTH_TEXT.search(message):
             raise AuthenticationError("invalid_auth")
         if code != "200" or result.get("data") is None:
+            # Business-level 5xx responses are transient service failures.
+            if code.isdigit() and int(code) >= 500:
+                raise ConnectionError("server_unavailable")
             raise ProtocolError("business_rejected")
         return result["data"]
 

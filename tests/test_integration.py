@@ -2,13 +2,19 @@
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.exceptions import ConfigEntryError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.tianjin_water.api import opaque_id
-from custom_components.tianjin_water.const import BASE_URL, DOMAIN, HISTORY_SECONDS
-from custom_components.tianjin_water.coordinator import WaterCoordinator
+from custom_components.tianjin_water.const import (
+    BASE_URL,
+    DOMAIN,
+    HISTORY_SECONDS,
+    MAX_PROTOCOL_FAILURES,
+    MAX_RETRY_SECONDS,
+    POLL_SECONDS,
+)
+from custom_components.tianjin_water.coordinator import WaterCoordinator, retry_delay
 from custom_components.tianjin_water.diagnostics import async_get_config_entry_diagnostics
 
 from .conftest import ACCOUNT, METER_A, METER_B, SESSION, bill, request_count, setup_responses
@@ -114,12 +120,13 @@ async def test_device_hierarchy_and_entity_ids_survive_reload(hass, entry, http_
         ({"status": 401}, "invalid_auth"),
         (
             {"status": 404, "headers": {"Set-Cookie": "SESSION=anonymous_replacement; Path=/"}},
-            "unexpected_http_status",
+            "session_rejected",
         ),
-        ({"body": ""}, "unexpected_response"),
     ],
 )
-async def test_stop_latch_survives_refresh_and_restart(hass, entry, http_mock, response, reason):
+async def test_auth_stop_latch_survives_refresh_and_restart(
+    hass, entry, http_mock, response, reason
+):
     coordinator = await load_entry(hass, entry, http_mock)
     http_mock.post(BASE_URL + "/waterPayment/customBill", **response)
     coordinator._attempt_at -= 601
@@ -130,8 +137,10 @@ async def test_stop_latch_survives_refresh_and_restart(hass, entry, http_mock, r
     assert entry.data["session"] == SESSION
     assert coordinator.update_interval is None
     assert hass.states.get(entity_id(hass, entry, "balance")).state == "unavailable"
-    status = hass.states.get(entity_id(hass, entry, "collection_status")).state
-    assert status == ("authentication_required" if reason == "invalid_auth" else "stopped")
+    assert (
+        hass.states.get(entity_id(hass, entry, "collection_status")).state
+        == "authentication_required"
+    )
     await coordinator.async_refresh()
     assert request_count(http_mock) == 5
     await hass.config_entries.async_unload(entry.entry_id)
@@ -141,39 +150,97 @@ async def test_stop_latch_survives_refresh_and_restart(hass, entry, http_mock, r
     assert request_count(http_mock) == 5
 
 
-async def test_three_transient_failures_stop_without_immediate_retry(hass, entry, http_mock):
+async def test_connection_failures_back_off_without_stopping(hass, entry, http_mock):
     coordinator = await load_entry(hass, entry, http_mock)
-    for attempt in range(3):
+    for attempt in range(1, 9):
         http_mock.post(BASE_URL + "/waterPayment/customBill", status=503)
         coordinator._attempt_at -= 601
         await coordinator.async_refresh()
-        assert request_count(http_mock) == 5 + attempt
+        await hass.async_block_till_done()
+        assert not coordinator.last_update_success
+        assert coordinator.stop_reason is None
+        assert coordinator.consecutive_errors == attempt
+        assert entry.data["connection_failures"] == attempt
+        assert request_count(http_mock) == 4 + attempt
+    assert hass.states.get(entity_id(hass, entry, "collection_status")).state == "retrying"
+
+
+async def test_protocol_failures_retry_then_stop(hass, entry, http_mock):
+    # Response anomalies are retried with backoff and only latch after the
+    # configured number of consecutive failures.
+    coordinator = await load_entry(hass, entry, http_mock)
+    for attempt in range(1, MAX_PROTOCOL_FAILURES):
+        http_mock.post(BASE_URL + "/waterPayment/customBill", body="")
+        coordinator._attempt_at -= 601
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        assert not coordinator.last_update_success
+        assert coordinator.stop_reason is None
+        assert coordinator.consecutive_protocol_errors == attempt
+        assert entry.data["protocol_failures"] == attempt
+        assert request_count(http_mock) == 4 + attempt
+    http_mock.post(BASE_URL + "/waterPayment/customBill", body="")
+    coordinator._attempt_at -= 601
+    await coordinator.async_refresh()
     await hass.async_block_till_done()
-    assert coordinator.stop_reason == "repeated_connection_error"
+    assert coordinator.stop_reason == "unexpected_response"
+    assert entry.data["stopped"] == "unexpected_response"
+    assert coordinator.update_interval is None
     assert hass.states.get(entity_id(hass, entry, "collection_status")).state == "stopped"
     await coordinator.async_refresh()
+    assert request_count(http_mock) == 4 + MAX_PROTOCOL_FAILURES
+
+
+async def test_success_resets_failure_counters(hass, entry, http_mock):
+    coordinator = await load_entry(hass, entry, http_mock)
+    http_mock.post(BASE_URL + "/waterPayment/customBill", status=503)
+    coordinator._attempt_at -= 601
+    await coordinator.async_refresh()
+    http_mock.post(BASE_URL + "/waterPayment/customBill", body="")
+    coordinator._attempt_at -= 601
+    await coordinator.async_refresh()
+    assert entry.data["connection_failures"] == 1
+    assert entry.data["protocol_failures"] == 1
+    http_mock.post(BASE_URL + "/waterPayment/customBill", payload=bill())
+    coordinator._attempt_at -= 601
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert coordinator.last_update_success
+    assert coordinator.consecutive_errors == 0
+    assert coordinator.consecutive_protocol_errors == 0
+    assert entry.data["connection_failures"] == 0
+    assert entry.data["protocol_failures"] == 0
     assert request_count(http_mock) == 7
 
 
-async def test_startup_failures_accumulate_across_setup_retries(hass, entry, http_mock):
+def test_retry_delay_grows_and_is_capped():
+    assert retry_delay(1) == POLL_SECONDS
+    assert retry_delay(2) == POLL_SECONDS * 2
+    assert retry_delay(5) == POLL_SECONDS * 2**4
+    assert retry_delay(6) == 19200
+    assert retry_delay(7) == MAX_RETRY_SECONDS
+    assert retry_delay(1000) == MAX_RETRY_SECONDS
+
+
+async def test_startup_connection_failures_never_stop(hass, entry, http_mock):
     # Build new coordinators like HA does for each setup retry; the counter
-    # must survive reconstruction and eventually latch the stop.
+    # must survive reconstruction, but transient errors must not latch a stop.
     from homeassistant.helpers.aiohttp_client import async_create_clientsession
     from homeassistant.helpers.update_coordinator import UpdateFailed
 
     from custom_components.tianjin_water.api import WaterClient
 
-    for i in range(3):
+    for i in range(8):
         http_mock.post(BASE_URL + "/waterPayment/customBill", status=503)
         coordinator = WaterCoordinator(
             hass, entry, WaterClient(async_create_clientsession(hass), ACCOUNT, SESSION)
         )
-        with pytest.raises(ConfigEntryError if i == 2 else UpdateFailed):
+        with pytest.raises(UpdateFailed):
             await coordinator._async_update_data()
         assert entry.data["connection_failures"] == i + 1
+        assert "stopped" not in entry.data
         await coordinator.async_shutdown()
-    assert entry.data["stopped"] == "repeated_connection_error"
-    assert request_count(http_mock) == 3
+    assert request_count(http_mock) == 8
 
 
 async def test_reordered_replaced_and_unsupported_meters(hass, entry, http_mock):

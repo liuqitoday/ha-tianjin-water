@@ -17,7 +17,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import WaterConfigEntry
-from .const import DOMAIN
+from .const import AUTH_STOP_REASONS, DOMAIN
 from .coordinator import WaterCoordinator
 
 PARALLEL_UPDATES = 0  # The coordinator serializes and throttles all requests.
@@ -122,7 +122,14 @@ class WaterSensor(CoordinatorEntity[WaterCoordinator], SensorEntity):
     _attr_has_entity_name = True
     # Chart data and poll metadata are live cache, not recorder history.
     _unrecorded_attributes = frozenset(
-        {"readings", "last_success", "history_updated", "request_count", "consecutive_errors"}
+        {
+            "readings",
+            "last_success",
+            "history_updated",
+            "request_count",
+            "consecutive_errors",
+            "consecutive_protocol_errors",
+        }
     )
 
     def __init__(
@@ -169,6 +176,7 @@ class WaterSensor(CoordinatorEntity[WaterCoordinator], SensorEntity):
                 else None,
                 "request_count": coordinator.client.request_count,
                 "consecutive_errors": coordinator.consecutive_errors,
+                "consecutive_protocol_errors": coordinator.consecutive_protocol_errors,
                 "stop_reason": coordinator.stop_reason,
             }
         if self.entity_description.key != "consumption" or not self.available:
@@ -204,7 +212,7 @@ class WaterSensor(CoordinatorEntity[WaterCoordinator], SensorEntity):
     def native_value(self) -> Decimal | date | str | None:
         key = self.entity_description.key
         if key == "collection_status":
-            if self.coordinator.stop_reason == "invalid_auth":
+            if self.coordinator.stop_reason in AUTH_STOP_REASONS:
                 return "authentication_required"
             if self.coordinator.stop_reason:
                 return "stopped"

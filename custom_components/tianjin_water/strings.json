@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Tianjin Water",
-        "description": "Use the SESSION from a successful query for your own water account. A full Cookie header is accepted. The account must remain linked to that WeChat user. Polling does not guarantee session renewal.",
+        "description": "Use the SESSION from a successful query for your own water account. The water service drops idle sessions, so capture and submit it promptly (within about 10 minutes). A full Cookie header is accepted. The account must remain linked to that WeChat user.",
         "data": {
           "custom_id": "Billing account number",
           "session": "SESSION or Cookie",
@@ -13,7 +13,7 @@
       },
       "reauth_confirm": {
         "title": "Tianjin Water",
-        "description": "Polling is paused. Provide a new SESSION for the same billing account. A known expired SESSION will not be retried.",
+        "description": "Polling is paused. Provide a new SESSION for the same billing account. Capture it from a successful query and submit it promptly; the water service drops idle sessions. A known expired SESSION will not be retried.",
         "data": {
           "session": "SESSION or Cookie",
           "user_agent": "User-Agent (optional)"
@@ -21,7 +21,7 @@
       },
       "reconfigure": {
         "title": "Tianjin Water",
-        "description": "Provide a working SESSION. Successful validation resumes polling for the same account. Resolve any account unlinking or server problem first.",
+        "description": "Provide a fresh working SESSION. Successful validation resumes polling for the same account. Capture it and submit it promptly; the water service drops idle sessions. Resolve any account unlinking or server problem first.",
         "data": {
           "session": "SESSION or Cookie",
           "user_agent": "User-Agent (optional)"
@@ -35,6 +35,7 @@
       "invalid_auth": "Authentication was rejected. Sign in again and obtain a new SESSION.",
       "cannot_connect": "Cannot connect to the water service. Try again later.",
       "unexpected_response": "The service returned an unexpected response. Expiry is unconfirmed. Check the account remains linked to the original WeChat user and the website works.",
+      "session_expired": "This SESSION has expired or timed out. The water service drops idle sessions; capture a new SESSION and submit it within about 10 minutes.",
       "same_expired_session": "This SESSION was already rejected. Provide a new SESSION."
     },
     "abort": {
@@ -67,7 +68,7 @@
         "name": "Collection status",
         "state": {
           "running": "Running",
-          "retrying": "Connection failed, waiting for next poll",
+          "retrying": "Transient failure, retrying with backoff",
           "authentication_required": "Authentication required",
           "stopped": "Stopped"
         }
@@ -77,6 +78,9 @@
   "exceptions": {
     "invalid_auth": {
       "message": "Authentication was rejected. Sign in again and obtain a new SESSION."
+    },
+    "session_rejected": {
+      "message": "The water service no longer recognizes the saved SESSION. Sign in again, obtain a new SESSION, and submit it promptly."
     },
     "cannot_connect": {
       "message": "Cannot connect to the water service. Try again later."

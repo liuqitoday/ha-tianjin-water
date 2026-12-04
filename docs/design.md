@@ -6,8 +6,9 @@
 - `ConfigEntry.runtime_data` 保存一个异步 `DataUpdateCoordinator`，所有实体共用数据。
 - 账户内串行查询，手动更新有 60 秒最小间隔；HTTP 总超时 20 秒、响应上限 2 MiB。
 - 每个账户使用 HA 的连接池与独立 CookieJar，禁止跳转，不自动采用 Set-Cookie。
-- HTTP/业务认证拒绝使用 `ConfigEntryAuthFailed`，异常停止使用 `ConfigEntryError`。
-- 停止原因持久化，未知响应与连续三次网络失败也停止，需要用户明确重新配置恢复。
+- HTTP/业务认证拒绝（含 4xx 同时下发新匿名 SESSION）使用 `ConfigEntryAuthFailed`，数据完整性问题与重试耗尽使用 `ConfigEntryError`。
+- 网络、超时、429 和业务 5xx 不永久停止，按 `min(600 × 2^(n-1), 21600)` 秒退避重试。
+- 响应级异常（无法解析的返回、未带替换 Cookie 的 4xx 等）最多连续重试 6 次，之后停止；户号不匹配、水表列表或抄表记录冲突等数据完整性问题立即停止。停止原因与失败计数持久化，需要用户明确重新配置恢复。
 - 不可用数据不转换为零；旧表保留实体身份，失去关联时显示不可用。
 - 历史与采集时间/计数使用 `_unrecorded_attributes`，避免重复写入 Recorder。
 
@@ -23,7 +24,8 @@
 | `POST /waterService/getUseWater` | 水表注册号 | 当前账号返回的 NB 表历史 |
 
 不会调用支付、充值、绑定、解绑、短信或资料修改接口。
-没有公开官方 API 契约，字段及认证行为可能变化。404 和新的匿名 SESSION 不等同于登录过期或续期成功。
+没有公开官方 API 契约，字段及认证行为可能变化。带新匿名 SESSION 的 4xx 视为会话不被识别；
+不带替换 Cookie 的 404 无法区分过期、解绑或路由变化，按可重试异常处理。
 
 ## 数值与请求量
 

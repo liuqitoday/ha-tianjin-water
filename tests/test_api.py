@@ -10,6 +10,7 @@ from custom_components.tianjin_water.api import (
     AuthenticationError,
     ConnectionError,
     ProtocolError,
+    SessionRejectedError,
     WaterClient,
     normalize_session,
     number,
@@ -68,14 +69,28 @@ async def test_auth_stops_concurrent_requests(http_mock, response):
     assert request_count(http_mock) == 1
 
 
+async def test_session_replacement_on_4xx_is_an_auth_rejection(http_mock):
+    http_mock.post(
+        BASE_URL + "/waterPayment/customBill",
+        status=404,
+        headers={"Set-Cookie": "SESSION=anonymous_replacement; Path=/water-supply-front"},
+        payload={"status": 404},
+    )
+    async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
+        client = WaterClient(session, ACCOUNT, SESSION)
+        with pytest.raises(SessionRejectedError):
+            await client.balance()
+        # The rejection is latched: no further request is attempted.
+        with pytest.raises(SessionRejectedError):
+            await client.balance()
+    assert request_count(http_mock) == 1
+
+
 @pytest.mark.parametrize(
     "response",
     [
-        {
-            "status": 404,
-            "headers": {"Set-Cookie": "SESSION=new_anonymous_session; Path=/"},
-            "payload": {"status": 404},
-        },
+        {"status": 400},
+        {"status": 404},
         {"body": ""},
         {"payload": []},
         {"payload": {"code": 200, "data": None}},
@@ -85,6 +100,8 @@ async def test_auth_stops_concurrent_requests(http_mock, response):
     ],
 )
 async def test_ambiguous_responses_are_not_called_auth_expiry(http_mock, response):
+    # Protocol anomalies are retryable, so a second attempt must be possible.
+    http_mock.post(BASE_URL + "/waterPayment/customBill", **response)
     http_mock.post(BASE_URL + "/waterPayment/customBill", **response)
     async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
         client = WaterClient(session, ACCOUNT, SESSION)
@@ -93,11 +110,17 @@ async def test_ambiguous_responses_are_not_called_auth_expiry(http_mock, respons
         with pytest.raises(ProtocolError):
             await client.balance()
         assert not list(session.cookie_jar)
-    assert request_count(http_mock) == 1
+    assert request_count(http_mock) == 2
 
 
 @pytest.mark.parametrize(
-    "response", [{"status": 429}, {"status": 503}, {"exception": TimeoutError()}]
+    "response",
+    [
+        {"status": 429},
+        {"status": 503},
+        {"exception": TimeoutError()},
+        {"payload": {"code": "500", "message": "服务器异常"}},
+    ],
 )
 async def test_transient_failure_is_not_credential_expiry(http_mock, response):
     http_mock.post(BASE_URL + "/waterPayment/customBill", **response)

@@ -2,16 +2,19 @@
 
 先查看「设置 → 设备与服务 → Tianjin Water」的条目状态。
 如集成仍加载，采集状态实体提供 `last_success`、`history_updated`、`request_count`、
-`consecutive_errors` 和 `stop_reason`；时间包含时区。请求计数为当前客户端实例的计数，重载后会重新开始。
+`consecutive_errors`、`consecutive_protocol_errors` 和 `stop_reason`；时间包含时区。
+请求计数为当前客户端实例的计数，重载后会重新开始。
 
 | 现象 | 含义与处理 |
 | --- | --- |
 | `running`，最近成功时间正常推进 | 查询成功；余额不变也应更新成功时间 |
-| `retrying` | 临时网络、限流或服务端错误，下次轮询再试 |
+| `retrying` | 临时网络、限流、业务 5xx 或可重试的响应异常；自动退避重试，无需操作 |
 | `authentication_required` / `invalid_auth` | 明确认证拒绝；重新进入官方页面抓取新 SESSION，再在原条目中重新认证 |
-| `unexpected_http_status`（例如 404） | 不能直接判定过期；先确认网页能查询、户号仍绑定在相同微信用户下，再重新配置 |
-| `unexpected_response`、字段或格式错误 | 上游响应无法可靠解释，已停止；提供静态错误码，不要反复刷新 |
-| `repeated_connection_error` | 连续三次连接失败后停止；恢复网络/服务后通过重新配置验证 |
+| `authentication_required` / `session_rejected` | 服务器已不认当前会话（4xx 同时下发新匿名 SESSION）；重新抓取并在约 10 分钟内提交 |
+| `unexpected_http_status`（例如 404） | 无替换 Cookie 时先按退避重试；连续 6 次异常后停止。确认网页能查询、户号仍绑定在相同微信用户下，再重新配置 |
+| `unexpected_response`（无法解析的响应） | 在连续 6 次后停止；提供静态错误码，不要反复刷新 |
+| 户号不匹配、水表列表或抄表记录冲突 | 数据完整性问题，立即停止；确认客户数据与网页一致后重新配置 |
+| 长时间保持 `retrying` | 网络或服务持续异常；连接类失败不会因次数停止，检查网络、代理或服务状态 |
 | 重启后条目加载失败 | 停止标记会持久化，重启不会解除；按停止原因处理后重新配置 |
 | 找不到集成 | 检查 HA 版本和目录层级，重启 HA；安装目录下须直接有 manifest.json |
 | 能看余额却没有水表 | 当前仅支持后台返回的 NB 表；IC 表及其他类型不按 NB 语义解析 |
