@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2 — 2026-12-14
+
+- Retry backoff is now capped at the normal 10-minute poll interval (2, 4, 8, then 10
+  minutes). Polls double as the session keep-alive, so longer gaps could let a transient
+  connection outage expire the server-side SESSION and force a manual WeChat re-login.
+  This matches the 2026-12-12 incident: two connection failures plus the old 20-minute
+  backoff left a 40-minute polling gap, after which the service rejected the session.
+- Documented that only a fresh WeChat OAuth page load can mint or renew a SESSION; there is
+  no refresh or keep-alive endpoint on the service.
+
 ## 0.3.1 — 2026-12-04
 
 - Transient connection, rate-limit, and business 5xx failures now retry indefinitely with capped

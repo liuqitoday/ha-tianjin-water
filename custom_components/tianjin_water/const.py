@@ -14,6 +14,9 @@ HISTORY_SECONDS = 21600
 REQUEST_TIMEOUT = 20
 MIN_REQUEST_INTERVAL = 60
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-MAX_RETRY_SECONDS = 6 * 3600
+# Retry soon after a failure, but never slower than a normal poll: the service
+# expires an idle SESSION within tens of minutes, so a longer backoff gap can
+# turn a transient outage into a manual reauthentication.
+RETRY_BASE_SECONDS = 120
 MAX_PROTOCOL_FAILURES = 6
 AUTH_STOP_REASONS = frozenset({"invalid_auth", "session_rejected"})

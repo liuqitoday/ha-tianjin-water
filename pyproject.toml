@@ -1,6 +1,6 @@
 [project]
 name = "tianjin-water-integration"
-version = "0.3.1"
+version = "0.3.2"
 requires-python = ">=3.14"
 
 [tool.pytest.ini_options]
