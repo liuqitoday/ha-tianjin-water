@@ -27,9 +27,9 @@ from .const import (
     DOMAIN,
     HISTORY_SECONDS,
     MAX_PROTOCOL_FAILURES,
-    MAX_RETRY_SECONDS,
     MIN_REQUEST_INTERVAL,
     POLL_SECONDS,
+    RETRY_BASE_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,8 +48,13 @@ RETRYABLE_PROTOCOL_REASONS = frozenset(
 
 
 def retry_delay(failures: int) -> int:
-    """Return capped exponential backoff in seconds for consecutive failures."""
-    return min(POLL_SECONDS * 2 ** max(failures - 1, 0), MAX_RETRY_SECONDS)
+    """Return exponential backoff capped at the normal poll interval.
+
+    Requests double as the session keep-alive. Backing off beyond a normal
+    poll risks letting the server expire an idle SESSION during an outage,
+    which would require a fresh WeChat login instead of a transient retry.
+    """
+    return min(RETRY_BASE_SECONDS * 2 ** max(failures - 1, 0), POLL_SECONDS)
 
 
 class WaterCoordinator(DataUpdateCoordinator[Snapshot]):

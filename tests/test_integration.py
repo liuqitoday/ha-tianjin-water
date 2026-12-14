@@ -11,8 +11,8 @@ from custom_components.tianjin_water.const import (
     DOMAIN,
     HISTORY_SECONDS,
     MAX_PROTOCOL_FAILURES,
-    MAX_RETRY_SECONDS,
     POLL_SECONDS,
+    RETRY_BASE_SECONDS,
 )
 from custom_components.tianjin_water.coordinator import WaterCoordinator, retry_delay
 from custom_components.tianjin_water.diagnostics import async_get_config_entry_diagnostics
@@ -213,13 +213,14 @@ async def test_success_resets_failure_counters(hass, entry, http_mock):
     assert request_count(http_mock) == 7
 
 
-def test_retry_delay_grows_and_is_capped():
-    assert retry_delay(1) == POLL_SECONDS
-    assert retry_delay(2) == POLL_SECONDS * 2
-    assert retry_delay(5) == POLL_SECONDS * 2**4
-    assert retry_delay(6) == 19200
-    assert retry_delay(7) == MAX_RETRY_SECONDS
-    assert retry_delay(1000) == MAX_RETRY_SECONDS
+def test_retry_delay_grows_but_never_exceeds_poll_interval():
+    assert retry_delay(1) == RETRY_BASE_SECONDS
+    assert retry_delay(2) == RETRY_BASE_SECONDS * 2
+    assert retry_delay(3) == RETRY_BASE_SECONDS * 4
+    # Retries must stay at least as frequent as the poll that keeps the
+    # session alive.
+    assert retry_delay(4) == POLL_SECONDS
+    assert retry_delay(1000) == POLL_SECONDS
 
 
 async def test_startup_connection_failures_never_stop(hass, entry, http_mock):

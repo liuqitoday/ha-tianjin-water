@@ -12,7 +12,7 @@ async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: WaterConfigEntry
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
-        "version": "0.3.1",
+        "version": "0.3.2",
         "poll_seconds": POLL_SECONDS,
         "history_seconds": HISTORY_SECONDS,
         "stop_reason": entry.data.get(CONF_STOPPED),
